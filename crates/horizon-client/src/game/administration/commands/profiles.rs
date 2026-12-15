@@ -3,11 +3,13 @@
 //! BanPlayerCommands, PardonCommand, BanIpCommands, PardonIpCommand,
 //! BanListCommands, SetPlayerIdleTimeoutCommand, TransferCommand,
 //! WhitelistCommand): commands of a dedicated server, run on its lists by an
-//! operator in game (the console has its own handlers in game/interface/dedicated/mod.rs).
+//! operator in game, the console or RCON (`Game::console_command` sends them here).
 //! Also `/stop`, `/save-all`, `/save-off` and `/save-on` (StopCommand,
 //! SaveAllCommand, SaveOffCommand, SaveOnCommand), on the switches the lists
 //! share.
-use super::{Arg, Context, DeferredSaveAll, Game, R, Target, command_host::profiles::ListsTarget, err};
+use super::{
+    Arg, Context, DeferredSaveAll, Game, R, Target, command_host::profiles::ListsTarget, err,
+};
 use horizon_client::{
     server::user_lists::{BanEntry, NameAndId, OpEntry},
     text::Text,
@@ -152,10 +154,11 @@ impl Game<'_> {
         }
     }
 
-    /// `CommandSourceStack.getTextName`.
+    /// `CommandSourceStack.getTextName`: the console's is "Server", an RCON client's "Rcon"
+    /// (`DedicatedServer.runCommand`'s `RconConsoleSource`).
     fn source_text_name(&self) -> String {
         if self.console_broadcast.is_some() {
-            "Server".to_owned()
+            self.server_name().plain()
         } else {
             self.acting_player_name().to_owned()
         }
@@ -232,16 +235,9 @@ impl Game<'_> {
                 };
                 let source = self.source_text_name();
                 for player in &players {
-                    let banned = lists.lock().unwrap().bans.contains(player);
-                    if banned {
+                    if !lists.lock().unwrap().ban(player, &source, reason.clone()) {
                         continue;
                     }
-                    lists.lock().unwrap().bans.add(BanEntry::new(
-                        player.clone(),
-                        Some(source.clone()),
-                        None,
-                        reason.clone(),
-                    ));
                     count += 1;
                     // BanListEntry.getReasonMessage.
                     let shown = reason.as_deref().map_or_else(
@@ -299,7 +295,9 @@ impl Game<'_> {
             }
             let removed = {
                 let mut l = lists.lock().unwrap();
-                l.ip_bans.get(&target).is_some() && l.ip_bans.remove(&target)
+                // `IpBanList.isBanned` is `StoredUserList.contains`: an entry that has
+                // expired still counts until it is removed here.
+                l.ip_bans.contains(&target) && l.ip_bans.remove(&target)
             };
             if !removed {
                 return Err(err("commands.pardonip.failed", &[]));
@@ -325,7 +323,7 @@ impl Game<'_> {
         let Some(ip) = ip else {
             return Err(err("commands.banip.invalid", &[]));
         };
-        if lists.lock().unwrap().ip_bans.get(&ip).is_some() {
+        if lists.lock().unwrap().ip_bans.contains(&ip) {
             return Err(err("commands.banip.failed", &[]));
         }
         let players: Vec<(u128, String)> = self
@@ -353,15 +351,25 @@ impl Game<'_> {
             None,
             reason.clone(),
         ));
+        // The players from that address in other regions are sent away by their regions.
+        self.server_lists_changed();
         self.feedback(Text::translate(
             "commands.banip.success",
             &[lit(&ip), Self::reason_message(reason.as_deref())],
         ));
         if !players.is_empty() {
-            let names: Vec<&str> = players.iter().map(|(_, n)| n.as_str()).collect();
+            // `EntitySelector.joinNames`: `ComponentUtils.formatList(players,
+            // Entity::getDisplayName)`, the gray ", " between them.
+            let names = players
+                .iter()
+                .map(|(uuid, name)| self.player_text(name, *uuid))
+                .collect();
             self.feedback(Text::translate(
                 "commands.banip.info",
-                &[lit(&players.len().to_string()), lit(&names.join(", "))],
+                &[
+                    lit(&players.len().to_string()),
+                    horizon_client::scoreboard_cmd::format_list(names),
+                ],
             ));
         }
         for (uuid, _) in &players {
@@ -465,5 +473,9 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
+#[path = "kick_ban_names_tests.rs"]
+mod kick_ban_names_tests;
+
+#[cfg(test)]
 #[path = "save_all_command_tests.rs"]
-mod save_all_command_tests;
+pub(in crate::game) mod save_all_command_tests;
